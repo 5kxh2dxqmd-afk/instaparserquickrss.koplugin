@@ -1,0 +1,753 @@
+-- QuickRSS: Parser Module
+-- Async HTTP fetcher + XML parser that normalises RSS 2.0 and Atom feeds into
+-- a flat article list.  For feeds that only publish summaries, full-text HTML
+-- is fetched at fetch-time via the FiveFilters API so articles can be read
+-- offline without a network connection.
+--
+-- Public API:
+--   Parser.fetchAll(feeds, on_success, on_error, on_progress, on_status)
+--     feeds       – array of { name, url } from Config.getFeeds()
+--     on_success  – function(articles, errors)
+--     on_error    – function(message) called only when ALL feeds fail
+--     on_progress – function(name, i, total) called before each feed fetch
+--     on_status   – function(message) called with a raw status string
+--
+--   Parser.parse(raw_xml)
+--     Returns (result, nil) on success or (nil, error_string) on failure.
+--     result = { feed_title = string, articles = { {title, link, snippet,
+--                                                   content, image_url}, ... } }
+
+local Config     = require("modules/data/config")
+local logger     = require("logger")
+local NetworkMgr = require("ui/network/manager")
+local util       = require("util")
+
+local Parser = {}
+
+-- ── _fetchRaw ─────────────────────────────────────────────────────────────────
+-- Synchronous HTTPS GET. Returns (body_string, nil) on success or
+-- (nil, error_string) on failure.  Must be called from within a
+-- NetworkMgr:runWhenOnline() closure.
+
+local function _fetchRaw(url)
+    local https      = require("ssl.https")
+    local ltn12      = require("ltn12")
+    local socketutil = require("socketutil")
+    local sink = {}
+    socketutil:set_timeout(
+        socketutil.LARGE_BLOCK_TIMEOUT,
+        socketutil.LARGE_TOTAL_TIMEOUT
+    )
+    local ok, code, _, status = https.request{
+        url     = url,
+        sink    = ltn12.sink.table(sink),
+        headers = {
+            ["User-Agent"] = "Mozilla/5.0 (compatible; wget/1.21)",
+            ["Accept"]     = "*/*",
+        },
+    }
+    socketutil:reset_timeout()
+
+    if not ok then return nil, tostring(code) end
+    if code ~= 200 then
+        return nil, "HTTP " .. tostring(code) .. " – " .. tostring(status)
+    end
+    return table.concat(sink), nil
+end
+
+-- ── _fetchPost ────────────────────────────────────────────────────────────────
+-- Synchronous HTTPS POST with a JSON body.  Returns (body_string, nil) on
+-- success or (nil, error_string) on failure.
+
+local function _fetchPost(url, json_body, headers_extra)
+    local https      = require("ssl.https")
+    local ltn12      = require("ltn12")
+    local socketutil = require("socketutil")
+    local sink = {}
+    local body_bytes = json_body or ""
+    local headers = {
+        ["User-Agent"]     = "Mozilla/5.0 (compatible; wget/1.21)",
+        ["Content-Type"]   = "application/json",
+        ["Content-Length"] = tostring(#body_bytes),
+        ["Accept"]         = "application/json",
+    }
+    if headers_extra then
+        for k, v in pairs(headers_extra) do headers[k] = v end
+    end
+    socketutil:set_timeout(
+        socketutil.LARGE_BLOCK_TIMEOUT,
+        socketutil.LARGE_TOTAL_TIMEOUT
+    )
+    local ok, code, _, status = https.request{
+        url     = url,
+        method  = "POST",
+        sink    = ltn12.sink.table(sink),
+        source  = ltn12.source.string(body_bytes),
+        headers = headers,
+    }
+    socketutil:reset_timeout()
+
+    if not ok then return nil, tostring(code) end
+    if code ~= 200 then
+        return nil, "HTTP " .. tostring(code) .. " – " .. tostring(status)
+    end
+    return table.concat(sink), nil
+end
+
+-- ── _jsonGet ──────────────────────────────────────────────────────────────────
+-- Minimal JSON string-value extractor.  Handles the subset of JSON that
+-- Instaparser returns: string fields (possibly multi-line, with escaped chars).
+-- Returns the value of the first occurrence of "key" in the JSON string, or nil.
+-- This avoids a full JSON parser dependency on the Kobo.
+
+local function _jsonGet(json, key)
+    if not json or not key then return nil end
+    local pattern = [["]] .. key .. [["%s*:%s*"(.-[^\])"]]
+    local v = json:match(pattern)
+    if not v then
+        v = json:match([["]] .. key .. [["%s*:%s*""]])
+        if v then return "" end
+        return nil
+    end
+    v = v:gsub('\\"', '"')
+    v = v:gsub('\\n', "\n")
+    v = v:gsub('\\r', "")
+    v = v:gsub('\\t', "\t")
+    v = v:gsub('\\\\', "\\")
+    v = v:gsub('\\/ ', "/")
+    return v
+end
+
+-- ── Full-text helpers ─────────────────────────────────────────────────────────
+
+-- Strip HTML tags and return the length of the remaining plain text.
+local function _plainLength(html)
+    if not html or html == "" then return 0 end
+    local plain = html:gsub("<[^>]+>", ""):gsub("%s+", " ")
+    return #(plain:match("^%s*(.-)%s*$") or "")
+end
+
+-- Return true when the HTML looks like a truncated summary.
+-- Checks for:
+--   • "Read full article / Read more / Continue reading" style links
+--   • An ellipsis (… or ...) near the end of the text, indicating a cut-off
+--   • Feeds that publish only a <description> with no real body content
+local TRUNCATION_PATTERNS = {
+    "read full article",
+    "read the full article",
+    "read more",
+    "continue reading",
+    "full story",
+    "see full article",
+    "read the rest",
+    "view full post",
+    "click here to read",
+    "the post .+ appeared first on",  -- common WordPress footer
+}
+local function _isTruncated(html)
+    if not html or html == "" then return false end
+    local lower = html:lower()
+    for _, pat in ipairs(TRUNCATION_PATTERNS) do
+        if lower:find(pat, 1, false) then return true end  -- patterns, not plain
+    end
+    -- Ellipsis in the last 120 characters of plain text is a strong truncation signal
+    local tail = lower:sub(-120)
+    tail = tail:gsub("<[^>]+>", "")  -- strip tags for clean check
+    if tail:find("…") or tail:find("%.%.%.") then return true end
+    return false
+end
+
+-- Extract a tag's inner content from an XML/HTML block.
+-- Handles both CDATA-wrapped and plain text values.
+-- Uses [%s%S] so the lazy match crosses newlines.
+local function _extractXmlTag(block, tag)
+    local value = block:match("<" .. tag .. "[^>]*>([%s%S]-)</" .. tag .. ">")
+    if not value then return nil end
+    value = value:match("^%s*(.-)%s*$")
+    local cdata = value:match("^<!%[CDATA%[([%s%S]*)%]%]>$")
+    return cdata or value
+end
+
+-- Remove unsafe HTML: block-level dangerous tags (script, iframe, …) and
+-- inline event handlers / javascript: URLs.
+local function _sanitizeHtml(html)
+    if type(html) ~= "string" or html == "" then return html end
+    for _, tag in ipairs({"script", "style", "iframe", "object", "embed", "noscript"}) do
+        -- [%s%S]- crosses newlines inside block-tag content
+        html = html:gsub("<" .. tag .. "[^>]*>[%s%S]-</" .. tag .. ">", "")
+        html = html:gsub("<" .. tag .. "[^>]*/?>", "")
+    end
+    -- Event handler attributes (onclick=, onload=, …)
+    html = html:gsub("%s+on[%w_%-]+%s*=%s*\"[^\"]*\"", "")
+    html = html:gsub("%s+on[%w_%-]+%s*=%s*'[^']*'", "")
+    -- Neutralise javascript: href/src values
+    html = html:gsub("(href%s*=%s*\")javascript:[^\"]*\"", "%1\"")
+    html = html:gsub("(href%s*=%s*')javascript:[^']*'",    "%1'")
+    html = html:gsub("(src%s*=%s*\")javascript:[^\"]*\"",  "%1\"")
+    html = html:gsub("(src%s*=%s*')javascript:[^']*'",     "%1'")
+    return html
+end
+
+-- ── Text helpers ─────────────────────────────────────────────────────────────
+
+-- Encode a Unicode code point as a UTF-8 string.
+local function utf8char(cp)
+    if cp < 0x80 then
+        return string.char(cp)
+    elseif cp < 0x800 then
+        return string.char(
+            0xC0 + math.floor(cp / 0x40),
+            0x80 + cp % 0x40)
+    elseif cp < 0x10000 then
+        return string.char(
+            0xE0 + math.floor(cp / 0x1000),
+            0x80 + math.floor(cp / 0x40) % 0x40,
+            0x80 + cp % 0x40)
+    elseif cp < 0x110000 then
+        return string.char(
+            0xF0 + math.floor(cp / 0x40000),
+            0x80 + math.floor(cp / 0x1000) % 0x40,
+            0x80 + math.floor(cp / 0x40) % 0x40,
+            0x80 + cp % 0x40)
+    end
+    return ""
+end
+
+-- Decode HTML/XML numeric and named character entities.
+local function decodeEntities(s)
+    if not s or s == "" then return s end
+    s = s:gsub("&#(%d+);", function(n)
+        local cp = tonumber(n)
+        return cp and cp >= 32 and utf8char(cp) or ""
+    end)
+    s = s:gsub("&#[xX](%x+);", function(h)
+        local cp = tonumber(h, 16)
+        return cp and cp >= 32 and utf8char(cp) or ""
+    end)
+    s = s:gsub("&nbsp;",  " ")
+    s = s:gsub("&lt;",    "<")
+    s = s:gsub("&gt;",    ">")
+    s = s:gsub("&quot;",  '"')
+    s = s:gsub("&apos;",  "'")
+    s = s:gsub("&amp;",   "&")  -- must be last to avoid double-decoding
+    return s
+end
+
+-- Convert HTML to plain text while preserving paragraph structure.
+-- Block-level elements become blank lines; <br> becomes a single newline;
+-- <li> items get a bullet prefix.  All remaining tags are stripped and
+-- common HTML entities are decoded.
+local function htmlToText(s)
+    if not s or s == "" then return "" end
+    -- Block-level elements → paragraph breaks
+    s = s:gsub("<[hH][1-6][^>]*>",    "\n\n")   -- heading open
+    s = s:gsub("</[hH][1-6]>",        "\n\n")   -- heading close
+    s = s:gsub("<[pP][^>]*>",         "\n\n")   -- <p>
+    s = s:gsub("</[pP]>",             "\n\n")   -- </p>
+    s = s:gsub("<[dD][iI][vV][^>]*>", "\n\n")   -- <div>
+    s = s:gsub("<[bB][rR]%s*/?>",     "\n")     -- <br> / <br/>
+    s = s:gsub("<[lL][iI][^>]*>",     "\n\x95 ") -- <li>  (\x95 = bullet)
+    -- Strip all remaining tags
+    s = s:gsub("<[^>]+>", "")
+    -- Decode HTML entities (numeric, hex, and named)
+    s = decodeEntities(s)
+    -- Normalise whitespace while preserving paragraph breaks
+    s = s:gsub("[ \t\r]+", " ")    -- collapse horizontal whitespace
+    s = s:gsub(" *\n *",    "\n")  -- trim spaces around newlines
+    s = s:gsub("\n\n\n+",   "\n\n") -- at most one blank line between paragraphs
+    s = s:match("^%s*(.-)%s*$")    -- trim leading/trailing whitespace
+    return s
+end
+
+-- ── Rate-limited full-text fetch ─────────────────────────────────────────────
+
+-- Reliable sleep using KOReader's FFI (socket.sleep is unreliable in LuaJIT).
+local function _sleep(seconds)
+    -- Use LuaSocket's sleep which is reliable in KOReader's environment
+    local ok, socket = pcall(require, "socket")
+    if ok and socket.sleep then
+        socket.sleep(seconds)
+    else
+        -- Fallback: FFI sleep (integer seconds only)
+        local ok2, ffi = pcall(require, "ffi")
+        if ok2 then
+            pcall(function() ffi.cdef("unsigned int sleep(unsigned int);") end)
+            pcall(function() ffi.C.sleep(math.max(1, math.floor(seconds))) end)
+        end
+    end
+end
+
+-- Session state.
+local _instaparser_last_call = 0
+local _instaparser_fails     = 0
+local _instaparser_suspended = false
+local INSTAPARSER_GIVE_UP    = 5
+local INSTAPARSER_RATE_LIMIT = 1.1  -- seconds (free tier: 1 req/s, +0.1s margin)
+
+local _fivefilters_last_call = 0
+local FIVEFILTERS_RATE_LIMIT = 3    -- seconds between FF calls to avoid 429s
+
+local function _hasNetwork()
+    local ok, mgr = pcall(require, "ui/network/manager")
+    if not ok then return true end  -- assume yes if we can't check
+    return mgr:isConnected()
+end
+
+-- Fetch full-text via FiveFilters with rate limiting.
+local function _fetchViaFiveFilters(article_url, ft_settings)
+    if not _hasNetwork() then return nil end
+
+    local now     = os.time()
+    local wait    = FIVEFILTERS_RATE_LIMIT - (now - _fivefilters_last_call)
+    if wait > 0 then _sleep(wait) end
+    _fivefilters_last_call = os.time()
+
+    local encoded = util.urlEncode(article_url)
+    if not encoded or encoded == "" then return nil end
+
+    local base_url = (ft_settings and ft_settings.fulltext_url)
+        or "https://ftr.fivefilters.net/makefulltextfeed.php"
+    local ff_url = base_url
+        .. "?step=3&fulltext=1&url=" .. encoded
+        .. "&max=3&links=preserve&exc=1&submit=Create+Feed"
+
+    local body, err = _fetchRaw(ff_url)
+    if not body then
+        logger.warn("QuickRSS FiveFilters fetch failed:", err)
+        return nil
+    end
+    if body:find("URL blocked", 1, true) then
+        logger.warn("QuickRSS FiveFilters URL blocked:", article_url)
+        return nil
+    end
+
+    local item_block = body:match("<item[^>]*>([%s%S]-)</item>")
+    if not item_block then return nil end
+
+    local desc = _extractXmlTag(item_block, "description")
+    if not desc or desc == "" then return nil end
+
+    desc = desc:gsub("&lt;", "<"):gsub("&gt;", ">"):gsub("&amp;", "&")
+
+    if desc:lower():find("[unable to retrieve full-text content]", 1, true) then
+        return nil
+    end
+
+    desc = desc:gsub(
+        '%s*<p>%s*<strong>%s*<a%s+href="https://blockads%.fivefilters%.org">Adblock%s+test</a>'
+        .. '%s*</strong>%s*<a%s+href="https://blockads%.fivefilters%.org/acceptable%.html">'
+        .. '%(Why%?%)</a>%s*</p>%s*',
+        ""
+    )
+
+    desc = _sanitizeHtml(desc)
+    if _plainLength(desc) < 200 then return nil end
+    return desc
+end
+
+-- Fetch full-text HTML for a single article URL.
+-- Instaparser is tried first if a key is set and the session is not suspended.
+-- FiveFilters is fallback (or primary when no key).
+-- Both services are rate-limited. Instaparser suspends after 5 failures.
+-- Returns (html_string, service_name) on success, or (nil, nil) on failure.
+local function _fetchFullText(article_url, ft_settings)
+    if not article_url or article_url == "" then return nil, nil end
+
+    local api_key = ft_settings and ft_settings.instaparser_api_key
+    local use_instaparser = api_key and api_key ~= ""
+                            and not _instaparser_suspended
+                            and _hasNetwork()
+
+    if use_instaparser then
+        -- ── Instaparser (primary) ─────────────────────────────────────────────
+        local now  = os.time()
+        local wait = INSTAPARSER_RATE_LIMIT - (now - _instaparser_last_call)
+        if wait > 0 then _sleep(wait) end
+        _instaparser_last_call = os.time()
+
+        local json_body = '{"url": "' .. article_url:gsub('"', '\\"') .. '"}' 
+        local body, err = _fetchPost(
+            "https://instaparser.com/api/1/article",
+            json_body,
+            { ["Authorization"] = "Bearer " .. api_key }
+        )
+        if body then
+            local error_msg = _jsonGet(body, "error")
+            if not error_msg then
+                local html = _jsonGet(body, "content")
+                if html and html ~= "" then
+                    html = _sanitizeHtml(html)
+                    if _plainLength(html) >= 200 then
+                        logger.info("QuickRSS Instaparser OK:", article_url)
+                        _instaparser_fails = 0
+                        local ok, Config = pcall(require, "modules/data/config")
+                        if ok then Config.recordInstaparserCall() end
+                        return html, "Instaparser"
+                    end
+                end
+                logger.warn("QuickRSS Instaparser: short/empty content for", article_url)
+            else
+                logger.warn("QuickRSS Instaparser API error:", error_msg, "for", article_url)
+                _instaparser_last_error = error_msg
+            end
+        else
+            logger.warn("QuickRSS Instaparser failed:", err)
+        end
+
+        _instaparser_fails = _instaparser_fails + 1
+        if _instaparser_fails >= INSTAPARSER_GIVE_UP then
+            _instaparser_suspended = true
+            logger.warn("QuickRSS Instaparser: suspended after",
+                        INSTAPARSER_GIVE_UP, "failures -- check your API key")
+        end
+
+        -- ── FiveFilters (fallback after Instaparser failure) ──────────────────
+        logger.info("QuickRSS falling back to FiveFilters for:", article_url)
+        local ff_html = _fetchViaFiveFilters(article_url, ft_settings)
+        if ff_html then return ff_html, "FiveFilters (fallback)" end
+        return nil, nil
+    else
+        -- ── FiveFilters only (no key set) ─────────────────────────────────────
+        local ff_html = _fetchViaFiveFilters(article_url, ft_settings)
+        if ff_html then return ff_html, "FiveFilters" end
+        return nil, nil
+    end
+end
+
+-- ── _needsFullText ────────────────────────────────────────────────────────────
+-- Decide whether an article should be sent to FiveFilters.
+-- An article needs full-text fetch when ANY of these are true:
+--   1. Content is short  (<= 5 000 plain-text chars) — catches medium previews
+--      that the original 2 000-char limit missed.
+--   2. Content shows truncation signals ("read more" link, trailing ellipsis).
+--   3. Content is empty (no body at all).
+-- The threshold is intentionally generous: a real full article is almost
+-- always >5 000 chars; a generous threshold avoids wasting FiveFilters calls
+-- only on articles that are clearly already complete.
+local FULLTEXT_CHAR_THRESHOLD = 5000
+
+local function _needsFullText(art)
+    if not art.link or art.link == "" then return false end
+    local len = _plainLength(art.content)
+    if len == 0 then return true end                        -- empty body
+    if len <= FULLTEXT_CHAR_THRESHOLD then return true end  -- short / preview
+    if _isTruncated(art.content) then return true end       -- "read more" etc.
+    return false
+end
+
+-- ── fetchAll ──────────────────────────────────────────────────────────────────
+-- Fetch every feed in `feeds` sequentially (inside a single runWhenOnline
+-- call so the WiFi dialog appears at most once) and combine all parsed
+-- articles into a single flat list.  Articles whose RSS content looks like a
+-- summary are enriched with full-text HTML via FiveFilters at fetch time.
+function Parser.fetchAll(feeds, on_success, on_error, on_progress, on_status, cached_by_link)
+    local UIManager = require("ui/uimanager")
+
+    local function _doFetch()
+        local all_articles = {}
+        local errors       = {}
+
+        -- ── Phase 1: fetch and parse every feed ──────────────────────────────
+        for i, feed in ipairs(feeds) do
+            if on_progress then on_progress(feed.name, i, #feeds) end
+            -- Ensure the URL has a scheme; stored URLs may omit it
+            local url = feed.url:match("^https?://") and feed.url
+                        or ("https://" .. feed.url)
+            logger.info("QuickRSS fetching:", url)
+
+            local raw_xml, err = _fetchRaw(url)
+            if not raw_xml then
+                logger.warn("QuickRSS fetch failed for", feed.name, ":", err)
+                table.insert(errors, feed.name .. ": " .. err)
+            else
+                logger.info("QuickRSS fetch OK:", feed.name, #raw_xml, "bytes")
+                logger.dbg("QuickRSS XML preview:", raw_xml:sub(1, 300))
+
+                local result, parse_err = Parser.parse(raw_xml)
+                if not result then
+                    logger.warn("QuickRSS parse error for", feed.name, ":", parse_err)
+                    table.insert(errors, feed.name .. ": " .. tostring(parse_err))
+                else
+                    -- Respect the configured per-feed limit (feeds return newest first,
+                    -- so dropping from the tail keeps the most recent articles).
+                    local limit = Config.getArticleSettings().items_per_feed
+                    while #result.articles > limit do
+                        table.remove(result.articles)
+                    end
+                    for _, article in ipairs(result.articles) do
+                        article.source   = feed.name
+                        article.feed_url = feed.url
+                        table.insert(all_articles, article)
+                    end
+                end
+            end
+        end
+
+        -- ── Phase 2: enrich thin articles with full text via FiveFilters ─────
+        local art_settings = Config.getArticleSettings()
+        -- ── Phase 2a: restore already-enriched content from cache ────────────
+        -- Each article that was successfully enriched by FiveFilters gets an
+        -- `ft_fetched = true` flag stamped on it (see Phase 2b).  That flag is
+        -- a small boolean that survives serialisation reliably — unlike the full
+        -- HTML content field, which can be large enough to be silently truncated
+        -- by LuaSettings.  On every refresh we carry over both the flag AND the
+        -- cached content for any article we've already processed, so FiveFilters
+        -- is only called for genuinely new articles that have never been enriched.
+        local needs_ft = {}
+        if art_settings.fulltext_enabled then
+            local Config = require("modules/data/config")
+            for _, art in ipairs(all_articles) do
+                -- Check per-feed skip setting
+                if art.feed_url and art.feed_url ~= "" and Config.getFeedSkipFulltext(art.feed_url) then
+                    logger.dbg("QuickRSS: skipping fulltext for feed", art.feed_url)
+                elseif _needsFullText(art) then
+                    local cached = cached_by_link and cached_by_link[art.link]
+                    if cached and cached.ft_fetched then
+                        art.ft_fetched = true
+                        art.content    = cached.content
+                        art.full_text  = cached.full_text
+                        art.snippet    = cached.snippet
+                        if not art.image_url then art.image_url = cached.image_url end
+                        logger.dbg("QuickRSS: restored cached full-text for", art.link)
+                    else
+                        table.insert(needs_ft, art)
+                    end
+                end
+            end
+        end
+
+        -- ── Phase 2b: fetch full text for new/uncached articles ───────────────
+        if #needs_ft > 0 then
+            local ft_settings = {
+                fulltext_url        = art_settings.fulltext_url,
+                instaparser_api_key = art_settings.instaparser_api_key,
+            }
+            for j, art in ipairs(needs_ft) do
+                if on_status then
+                    on_status("Fetching full text " .. j .. "/" .. #needs_ft
+                              .. "\n(" .. art.source .. ")")
+                end
+                logger.info("QuickRSS full-text fetch:", art.link)
+                local full_html = _fetchFullText(art.link, ft_settings)
+                if full_html then
+                    art.content    = full_html
+                    art.ft_fetched = true  -- stamp: don't call FiveFilters again
+                    local plain    = htmlToText(full_html)
+                    art.full_text  = plain
+                    art.snippet    = plain:gsub("\n+", " "):sub(1, 300)
+                    if not art.image_url then
+                        art.image_url = full_html:match('<img[^>]+src%s*=%s*"(https?://[^"]+)"')
+                            or full_html:match("<img[^>]+src%s*=%s*'(https?://[^']+)'")
+                    end
+                end
+            end
+        end
+
+        if #all_articles == 0 and #errors > 0 then
+            if on_error then on_error(table.concat(errors, "\n")) end
+        else
+            if on_success then on_success(all_articles, errors) end
+        end
+    end  -- _doFetch
+
+    if NetworkMgr:isConnected() then
+        -- Already online — skip runWhenOnline entirely so no popup appears.
+        _doFetch()
+    else
+        -- WiFi is off — let NetworkMgr prompt the user to connect.
+        -- Once connected, close the "Connected" InfoMessage (tag = "NetworkMgr")
+        -- before starting the blocking fetch, otherwise it covers our progress.
+        NetworkMgr:runWhenOnline(function()
+            UIManager:nextTick(function()
+                for i = #UIManager._window_stack, 1, -1 do
+                    local w = UIManager._window_stack[i]
+                    if w and w.widget and w.widget.tag == "NetworkMgr" then
+                        UIManager:close(w.widget)
+                        break
+                    end
+                end
+                _doFetch()
+            end)
+        end)
+    end
+end
+
+-- ── parse helpers ─────────────────────────────────────────────────────────────
+
+-- Extract the src URL of the first <img> element found in an HTML string.
+local function firstImageUrl(html)
+    if not html then return nil end
+    return html:match('<img[^>]+src%s*=%s*"(https?://[^"]+)"')
+        or html:match("<img[^>]+src%s*=%s*'(https?://[^']+)'")
+end
+
+-- Extract the best thumbnail URL for an item, preferring explicit media
+-- namespace / enclosure declarations over scraping the HTML body.
+local function extractThumbnailUrl(raw, content)
+    -- <media:thumbnail url="..."/>
+    local mt = raw["media:thumbnail"]
+    if type(mt) == "table" and mt._attr and mt._attr.url then
+        return mt._attr.url
+    end
+    -- <media:content url="..." medium="image"> or type="image/..."
+    local mc = raw["media:content"]
+    if type(mc) == "table" and mc._attr and mc._attr.url then
+        local med  = mc._attr.medium or ""
+        local mime = mc._attr.type   or ""
+        if med == "image" or mime:match("^image/") then
+            return mc._attr.url
+        end
+    end
+    -- <enclosure url="..." type="image/..."/>  (RSS 2.0)
+    local enc = raw.enclosure
+    if type(enc) == "table" and enc._attr and enc._attr.url then
+        if (enc._attr.type or ""):match("^image/") then
+            return enc._attr.url
+        end
+    end
+    -- Fall back to first remote <img> found in the HTML body
+    return firstImageUrl(content)
+end
+
+-- Safely coerce a value that may be a string or a single-element table to a
+-- string.  simpleTreeHandler sometimes wraps plain text in a 1-element table.
+local function toStr(v)
+    if type(v) == "string" then return v end
+    if type(v) == "table"  then return toStr(v[1]) end
+    return ""
+end
+
+-- Ensure a value that may be a table of items OR a single item is always
+-- returned as an array.  simpleTreeHandler reduces 1-element vectors.
+local function toArray(v)
+    if type(v) ~= "table" then return {} end
+    -- A vector has integer keys 1..n; a single reduced item has string keys.
+    if v[1] ~= nil then return v end
+    return { v }  -- wrap the single item so callers can always ipairs()
+end
+
+-- ── parse ─────────────────────────────────────────────────────────────────────
+-- Convert a raw RSS 2.0 or Atom XML string into a normalised result table.
+-- Returns (result_table, nil) on success, (nil, error_string) on failure.
+function Parser.parse(raw_xml)
+    local xmlParser     = require("modules/lib/xml").xmlParser
+    local treeHandler   = require("modules/lib/handler").simpleTreeHandler
+
+    -- Strip the UTF-8 BOM that some feeds prepend (xml.lua doesn't handle it)
+    raw_xml = raw_xml:gsub("^\xef\xbb\xbf", "", 1)
+
+    local handler = treeHandler()
+    local ok, err = pcall(function()
+        xmlParser(handler):parse(raw_xml)
+    end)
+    if not ok then
+        logger.warn("QuickRSS XML parse error:", err)
+        return nil, tostring(err)
+    end
+
+    local tree = handler.root
+    local feed_title, raw_items, is_atom
+
+    -- ── Detect feed format ──────────────────────────────────────────────────
+    if tree.rss and tree.rss.channel then
+        local ch  = tree.rss.channel
+        feed_title = toStr(ch.title)
+        raw_items  = toArray(ch.item)
+    elseif tree.feed then
+        is_atom    = true
+        feed_title = toStr(tree.feed.title)
+        raw_items  = toArray(tree.feed.entry)
+    else
+        return nil, "Unrecognised feed format"
+    end
+
+    logger.info("QuickRSS parsed feed:", feed_title, "items:", #raw_items)
+
+    -- ── Normalise each item/entry ───────────────────────────────────────────
+    local articles = {}
+    for _, raw in ipairs(raw_items) do
+        local title, link, content
+
+        if is_atom then
+            title   = toStr(raw.title)
+            -- Atom <link> may be a single {_attr={href=…}} or an array of them
+            -- when the entry has multiple <link> elements (e.g. alternate + self).
+            if type(raw.link) == "table" then
+                if raw.link._attr then
+                    -- Single <link>
+                    link = raw.link._attr.href or ""
+                elseif raw.link[1] then
+                    -- Multiple <link> elements: prefer rel="alternate"
+                    link = ""
+                    for _, l in ipairs(raw.link) do
+                        if type(l) == "table" and l._attr then
+                            if l._attr.rel == "alternate" or not l._attr.rel then
+                                link = l._attr.href or ""
+                                break
+                            end
+                        end
+                    end
+                    -- Fall back to first link if no alternate found
+                    if link == "" and type(raw.link[1]) == "table"
+                                  and raw.link[1]._attr then
+                        link = raw.link[1]._attr.href or ""
+                    end
+                else
+                    link = ""
+                end
+            else
+                link = toStr(raw.link)
+            end
+            -- Atom full text may be in <content> or <summary>
+            content = toStr(raw.content ~= nil and raw.content or raw.summary)
+        else
+            title   = toStr(raw.title)
+            link    = toStr(raw.link)
+            -- RSS full text is in <content:encoded>; fall back to <description>
+            content = toStr(raw["content:encoded"] ~= nil
+                            and raw["content:encoded"]
+                            or  raw.description)
+        end
+
+        -- Publication date: pubDate (RSS) or published/updated (Atom)
+        local date = is_atom
+            and toStr(raw.published or raw.updated or "")
+            or  toStr(raw.pubDate or "")
+
+        -- Decode HTML entities in the title (e.g. &#8217; → ')
+        title = decodeEntities(title)
+        -- Cap title length to prevent memory issues with malformed feeds.
+        if #title > 500 then title = title:sub(1, 499) .. "…" end
+
+        local plain = htmlToText(content)
+        table.insert(articles, {
+            title     = title,
+            link      = link,
+            date      = date,
+            -- Snippet is flattened (newlines → spaces) for single-block card display
+            snippet   = plain:gsub("\n+", " "):sub(1, 300),
+            full_text = plain,    -- paragraph-aware plain text (fallback)
+            content   = content,  -- raw HTML for the article reader
+            image_url = extractThumbnailUrl(raw, content),
+        })
+    end
+
+    return { feed_title = feed_title, articles = articles }, nil
+end
+
+-- Public alias for article_reader link fetching
+Parser.fetchFullText = _fetchFullText
+
+-- Track the last Instaparser error message for UI reporting.
+local _instaparser_last_error = nil
+
+-- Expose session Instaparser state for post-fetch notifications.
+function Parser.getInstaparserStatus()
+    return {
+        suspended  = _instaparser_suspended,
+        fails      = _instaparser_fails,
+        last_error = _instaparser_last_error,
+    }
+end
+
+return Parser
