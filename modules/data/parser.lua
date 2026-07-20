@@ -286,6 +286,7 @@ local INSTAPARSER_RATE_LIMIT = 1.1  -- seconds (free tier: 1 req/s, +0.1s margin
 
 local _fivefilters_last_call = 0
 local FIVEFILTERS_RATE_LIMIT = 3    -- seconds between FF calls to avoid 429s
+local _fivefilters_suspended = false
 
 local function _hasNetwork()
     local ok, mgr = pcall(require, "ui/network/manager")
@@ -295,7 +296,8 @@ end
 
 -- Fetch full-text via FiveFilters with rate limiting.
 local function _fetchViaFiveFilters(article_url, ft_settings)
-    if not _hasNetwork() then return nil end
+    if not _hasNetwork() then return nil, "offline" end
+    if _fivefilters_suspended then return nil, "rate_limited" end
 
     local now     = os.time()
     local wait    = FIVEFILTERS_RATE_LIMIT - (now - _fivefilters_last_call)
@@ -314,23 +316,31 @@ local function _fetchViaFiveFilters(article_url, ft_settings)
     local body, err = _fetchRaw(ff_url)
     if not body then
         logger.warn("QuickRSS FiveFilters fetch failed:", err)
-        return nil
+        -- A 429 means the public service has rejected this client.  Continuing
+        -- through every queued article only makes the refresh take minutes and
+        -- cannot succeed, so stop for the rest of this KOReader session.
+        if tostring(err):find("HTTP 429", 1, true) then
+            _fivefilters_suspended = true
+            logger.warn("QuickRSS FiveFilters suspended after HTTP 429")
+            return nil, "rate_limited"
+        end
+        return nil, "failed"
     end
     if body:find("URL blocked", 1, true) then
         logger.warn("QuickRSS FiveFilters URL blocked:", article_url)
-        return nil
+        return nil, "blocked"
     end
 
     local item_block = body:match("<item[^>]*>([%s%S]-)</item>")
-    if not item_block then return nil end
+    if not item_block then return nil, "invalid_response" end
 
     local desc = _extractXmlTag(item_block, "description")
-    if not desc or desc == "" then return nil end
+    if not desc or desc == "" then return nil, "empty" end
 
     desc = desc:gsub("&lt;", "<"):gsub("&gt;", ">"):gsub("&amp;", "&")
 
     if desc:lower():find("[unable to retrieve full-text content]", 1, true) then
-        return nil
+        return nil, "empty"
     end
 
     desc = desc:gsub(
@@ -341,8 +351,8 @@ local function _fetchViaFiveFilters(article_url, ft_settings)
     )
 
     desc = _sanitizeHtml(desc)
-    if _plainLength(desc) < 200 then return nil end
-    return desc
+    if _plainLength(desc) < 200 then return nil, "short" end
+    return desc, nil
 end
 
 -- Fetch full-text HTML for a single article URL.
@@ -403,14 +413,14 @@ local function _fetchFullText(article_url, ft_settings)
 
         -- ── FiveFilters (fallback after Instaparser failure) ──────────────────
         logger.info("QuickRSS falling back to FiveFilters for:", article_url)
-        local ff_html = _fetchViaFiveFilters(article_url, ft_settings)
+        local ff_html, ff_err = _fetchViaFiveFilters(article_url, ft_settings)
         if ff_html then return ff_html, "FiveFilters (fallback)" end
-        return nil, nil
+        return nil, ff_err
     else
         -- ── FiveFilters only (no key set) ─────────────────────────────────────
-        local ff_html = _fetchViaFiveFilters(article_url, ft_settings)
+        local ff_html, ff_err = _fetchViaFiveFilters(article_url, ft_settings)
         if ff_html then return ff_html, "FiveFilters" end
-        return nil, nil
+        return nil, ff_err
     end
 end
 
@@ -522,13 +532,21 @@ function Parser.fetchAll(feeds, on_success, on_error, on_progress, on_status, ca
                 fulltext_url        = art_settings.fulltext_url,
                 instaparser_api_key = art_settings.instaparser_api_key,
             }
-            for j, art in ipairs(needs_ft) do
+            local max_fulltext = tonumber(art_settings.fulltext_max_per_fetch) or 10
+            max_fulltext = math.max(0, math.floor(max_fulltext))
+            local total = math.min(#needs_ft, max_fulltext)
+            if total < #needs_ft then
+                logger.info("QuickRSS: limiting full-text fetches to", total,
+                            "of", #needs_ft, "new articles")
+            end
+            for j = 1, total do
+                local art = needs_ft[j]
                 if on_status then
-                    on_status("Fetching full text " .. j .. "/" .. #needs_ft
+                    on_status("Fetching full text " .. j .. "/" .. total
                               .. "\n(" .. art.source .. ")")
                 end
                 logger.info("QuickRSS full-text fetch:", art.link)
-                local full_html = _fetchFullText(art.link, ft_settings)
+                local full_html, ft_err = _fetchFullText(art.link, ft_settings)
                 if full_html then
                     art.content    = full_html
                     art.ft_fetched = true  -- stamp: don't call FiveFilters again
@@ -539,6 +557,10 @@ function Parser.fetchAll(feeds, on_success, on_error, on_progress, on_status, ca
                         art.image_url = full_html:match('<img[^>]+src%s*=%s*"(https?://[^"]+)"')
                             or full_html:match("<img[^>]+src%s*=%s*'(https?://[^']+)'")
                     end
+                end
+                if ft_err == "rate_limited" then
+                    if on_status then on_status("Full-text service rate-limited; continuing with feed summaries") end
+                    break
                 end
             end
         end

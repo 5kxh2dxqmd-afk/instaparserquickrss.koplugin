@@ -118,6 +118,13 @@ function SettingsUI:init()
     local row6 = makeRow(_("Full-text extraction"), self.ft_val,
                          function() self:_toggleFulltext() end)
 
+    self.ft_limit_val = TextWidget:new{
+        text = tostring(self.s.fulltext_max_per_fetch),
+        face = VALUE_FACE,
+    }
+    local row_ft_limit = makeRow(_("Full-text articles per refresh"), self.ft_limit_val,
+                                  function() self:_openFulltextLimitSpin() end)
+
     self.ft_url_val = TextWidget:new{
         text = self.s.fulltext_url == DEFAULT_FT_URL
             and _("Default") or _("Custom"),
@@ -158,6 +165,7 @@ function SettingsUI:init()
         CenterContainer:new{ dimen = Geom:new{ w = popup_w, h = ROW_H }, row4 },
         CenterContainer:new{ dimen = Geom:new{ w = popup_w, h = ROW_H }, row5 },
         CenterContainer:new{ dimen = Geom:new{ w = popup_w, h = ROW_H }, row6 },
+        CenterContainer:new{ dimen = Geom:new{ w = popup_w, h = ROW_H }, row_ft_limit },
         CenterContainer:new{ dimen = Geom:new{ w = popup_w, h = ROW_H }, row7 },
         CenterContainer:new{ dimen = Geom:new{ w = popup_w, h = ROW_H }, row_ip },
         CenterContainer:new{ dimen = Geom:new{ w = popup_w, h = ROW_H }, row_ip_usage },
@@ -165,7 +173,7 @@ function SettingsUI:init()
     }
 
     -- ── Popup frame ───────────────────────────────────────────────────────────
-    local rows_content_h = ROW_H * 10
+    local rows_content_h = ROW_H * 11
     local popup_h        = title_bar_h + rows_content_h + 2 * Size.border.window
 
     local popup = FrameContainer:new{
@@ -282,6 +290,26 @@ function SettingsUI:_toggleFulltext()
     UIManager:setDirty(self, function() return "ui", self.dimen end)
 end
 
+function SettingsUI:_openFulltextLimitSpin()
+    UIManager:show(SpinWidget:new{
+        title_text      = _("Full-text articles per refresh"),
+        info_text       = _("Limit external extraction requests so refreshes stay responsive. 0 disables automatic extraction."),
+        value           = self.s.fulltext_max_per_fetch,
+        value_min       = 0,
+        value_max       = 50,
+        value_step      = 1,
+        value_hold_step = 5,
+        default_value   = 10,
+        callback = function(spin)
+            self.s.fulltext_max_per_fetch = spin.value
+            Config.saveArticleSettings(self.s)
+            self.ft_limit_val:setText(tostring(spin.value))
+            self.rows_group:resetLayout()
+            UIManager:setDirty(self, function() return "ui", self.dimen end)
+        end,
+    })
+end
+
 function SettingsUI:_toggleCustomDns()
     self.s.custom_dns = not self.s.custom_dns
     Config.saveArticleSettings(self.s)
@@ -344,14 +372,14 @@ function SettingsUI:_editInstaparserKey()
     dialog = InputDialog:new{
         title      = _("Instaparser API key"),
         input      = self.s.instaparser_api_key or "",
-        input_hint = _("Falls back to FiveFilters if blank"),
+        input_hint = _("Uses the built-in key if blank"),
         buttons    = {
             {
                 { text = _("Cancel"), id = "close", callback = function() UIManager:close(dialog) end },
                 { text = _("Clear"),  callback = function()
-                    self.s.instaparser_api_key = ""
+                    self.s.instaparser_api_key = nil
                     Config.saveArticleSettings(self.s)
-                    self.ip_val:setText(_("Not set"))
+                    self.ip_val:setText(_("Set"))
                     self.rows_group:resetLayout()
                     UIManager:close(dialog)
                     UIManager:setDirty("all", "ui")

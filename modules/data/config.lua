@@ -37,8 +37,11 @@ local DEFAULT_ARTICLE_SETTINGS = {
     article_images_enabled = true,  -- download and display images inside articles
     card_font_size         = 14,    -- base font size for article cards in feed list
     fulltext_enabled       = true,  -- fetch full article text for truncated feeds
+    -- Full-text providers are deliberately rate-limited.  Keeping this small
+    -- makes a refresh finish promptly instead of holding the UI for minutes.
+    fulltext_max_per_fetch = 10,
     fulltext_url           = "https://ftr.fivefilters.net/makefulltextfeed.php",
-    instaparser_api_key    = "",
+    instaparser_api_key    = "7375097cc1c74864afd9d0d7646adebb",
     custom_dns             = false, -- use custom DNS resolver to bypass system DNS bugs
 }
 
@@ -105,6 +108,12 @@ function Config.getArticleSettings()
         if saved and saved[key] ~= nil then return saved[key] end
         return DEFAULT_ARTICLE_SETTINGS[key]
     end
+    -- An empty legacy value should not suppress the built-in key.  A non-empty
+    -- value remains an explicit per-device override.
+    local instaparser_key = DEFAULT_ARTICLE_SETTINGS.instaparser_api_key
+    if saved and saved.instaparser_api_key and saved.instaparser_api_key ~= "" then
+        instaparser_key = saved.instaparser_api_key
+    end
     return {
         items_per_feed         = num("items_per_feed"),
         max_cache_age_days     = num("max_cache_age_days"),
@@ -112,7 +121,8 @@ function Config.getArticleSettings()
         article_images_enabled = art_img,
         card_font_size         = num("card_font_size"),
         fulltext_enabled       = ft,
-        instaparser_api_key    = (saved and saved.instaparser_api_key)   or DEFAULT_ARTICLE_SETTINGS.instaparser_api_key,
+        fulltext_max_per_fetch = num("fulltext_max_per_fetch"),
+        instaparser_api_key    = instaparser_key,
         fulltext_url           = (saved and saved.fulltext_url)       or DEFAULT_ARTICLE_SETTINGS.fulltext_url,
         custom_dns             = cdns,
     }
